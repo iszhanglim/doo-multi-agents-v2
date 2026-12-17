@@ -112,7 +112,11 @@ npm start            # = cd web && npx tsx server/index.ts
    曾误以为「班级/场景接口带 token 也 401」，实为测试用 `Authorization: Bearer` 而旧实现只认 `X-Auth-Token`，
    真实账号（含 mustChangePassword=true 的 teacher）用对头即 200。**排查 401 先确认请求头用的是哪种**；
    `mustChangePassword` 不在 token payload 中，不参与 requireAuth 判定。
-   `/api/portraits`、`/api/stats`、`POST /api/scenario/:type` 是**开放接口**（无 requireAuth），无 token 也 200——属设计，非缺陷。
+   **所有业务接口均已要求登录**（`/api/assess`、`/api/scenario/:type`、`/api/portrait/:childId`、`/api/portraits`、
+   `/api/radar/:childId`、`/api/report/:childId`、`DELETE /api/portrait/:childId`、`/api/stats`、
+   `/api/conversation/{start,turn,end}`、`/api/classes`、`/api/scenarios`、`/api/tts`、`/api/stt` 均带 `requireAuth`），
+   无 token 一律 401；仍保持公开的只有 `/api/health`（探活）、`/api/auth/login`、`/api/auth/register`（受管理员/邀请码校验）。
+   `/api/auth/register` 默认关闭自注册：仅管理员或持 `REGISTER_CODE` 邀请码可调用；登录页已移除自助注册入口。
    `/api/scenario/:type` 仅注册 **POST**（与前端 `runScenario` 匹配），无 GET；场景详情不按 `GET /api/scenario/:id` 暴露。
 
 ## 5. 数据持久化：必须用内置 PostgreSQL
@@ -175,7 +179,7 @@ CREATE TABLE IF NOT EXISTS users (
 | `LLM_EXTRA_BODY` | ⬜ | JSON 对象，透传到请求体的额外字段（`LLMConfig.extraBody`）。**DeepSeek 思考模型必配 `{"thinking":{"type":"disabled"}}`**，否则思考耗尽 max_tokens 导致 content 为空。保留键 `model` / `messages` 会被忽略（防静默改写请求语义）。**当前对 `openai` / `custom` / `anthropic` 生效，`coze` 路径（SDK 入参受限）不生效** |
 | `LLM_TIMEOUT_MS` | ⬜ | 单次 LLM 调用超时毫秒，默认 `30000`。平台无数据交互约 90s 断连，配合 2 次尝试建议不超过 30s |
 | `LLM_TEMPERATURE` | ⬜ | `0.7`。`0` 是合法值（可求确定性输出），实现已按「未设置才取默认」处理 |
-| `LLM_MAX_TOKENS` | ⬜ | 默认 `2000`——**对思考型模型远远不够**，当前 `.env` 为 `8192`。注意 `coze` 路径不传该参数 |
+| `LLM_MAX_TOKENS` | ⬜ | 默认 `8192`（已从 2000 上调，避免评估 JSON 被截断）；当前 `.env` 为 `8192`。注意 `coze` 路径不传该参数 |
 | `DATABASE_URL` | ✅ 生产必填 | 从「数据库 → 设置」复制的连接串 |
 | `ACCESS_CODE` | ⚠️ **公网必填** | 站点级**共享**口令。设置后除 `/api/health` 外全部请求需 HTTP Basic 认证（用户名任意，密码填该值）。**不设置则站点完全公开**。注意它是全员同一个、**无法区分身份**，不承担授权职责 |
 | `ACCESS_REALM` | ⬜ | Basic 认证提示语，默认 `DOO Multi-Agent` |
@@ -278,7 +282,8 @@ The modules directory at ".../node_modules" will be removed and reinstalled from
 **第 2 层 · 登录令牌 + 角色（授权）**
 
 - `POST /api/auth/login` 成功后签发 HMAC 签名令牌（载荷含 `username` / `role` / 过期时间），
-  密钥取 `AUTH_SECRET`（未设置则复用 `ACCESS_CODE`），有效期 `AUTH_TOKEN_TTL_HOURS`（默认 12h）。
+  密钥取 `AUTH_SECRET`（未设置则复用 `ACCESS_CODE`；两者都未设置时使用进程内随机密钥，并在启用 PostgreSQL 时
+  尝试持久化到 `app_settings` 表，**禁止回退内置公开常量**），有效期 `AUTH_TOKEN_TTL_HOURS`（默认 12h）。
 - 前端存 `localStorage`（键 `doo_token`），以**自定义头 `X-Auth-Token`** 回传
   —— 用自定义头而非 `Authorization`，是为了不与浏览器缓存的 Basic 凭证互斥。
 - 管理类接口（`GET /api/auth/users`、`PATCH|DELETE /api/auth/user/:username`、

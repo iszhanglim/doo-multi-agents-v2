@@ -79,9 +79,13 @@ const VoiceOutput: React.FC<VoiceOutputProps> = ({ text, autoPlay = true }) => {
 
     setIsSpeaking(true);
     try {
+      const token = localStorage.getItem('doo_token');
       const res = await fetch(TTS_URL, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          ...(token ? { 'X-Auth-Token': token } : {}),
+        },
         body: JSON.stringify({ text, voice: VOICE, rate: '0%' }), // 奶气萌娃原声足够自然，不额外提速
       });
       if (!res.ok) throw new Error(`TTS ${res.status}`);

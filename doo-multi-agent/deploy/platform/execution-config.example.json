@@ -1,0 +1,26 @@
+{
+  "schema_version": 1,
+  "build": {
+    "runtime_key": "nodejs20",
+    "build_script": "build.sh",
+    "output_dir": "dist",
+    "environment": {
+      "CI": "true",
+      "NPM_CONFIG_REGISTRY": "https://registry.npmjs.org/"
+    },
+    "timeout_seconds": 3600
+  },
+  "runtime": {
+    "runtime_key": "nodejs20",
+    "start_script": "run.sh",
+    "port": 8000,
+    "environment": {
+      "PORT": "8000",
+      "LLM_PROVIDER": "openai",
+      "LLM_API_KEY": "<你的模型 API Key>",
+      "LLM_BASE_URL": "https://api.deepseek.com/chat/completions",
+      "LLM_MODEL": "deepseek-chat",
+      "DATABASE_URL": "postgresql://<用户名>:<密码>@<主机>:5432/<库名>?sslmode=require"
+    }
+  }
+}

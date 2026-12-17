@@ -1,5 +1,6 @@
 import { ChildPortrait, ClassPortraitGroup } from '../core/types';
 import { IPortraitStorage } from './IPortraitStorage';
+import { randomBytes } from 'crypto';
 import { Pool } from 'pg';
 
 export class PostgresStorage implements IPortraitStorage {
@@ -47,8 +48,36 @@ export class PostgresStorage implements IPortraitStorage {
         created_at TIMESTAMP DEFAULT NOW()
       );
       CREATE INDEX IF NOT EXISTS idx_scenarios_sort ON scenarios(sort_order);
+
+      CREATE TABLE IF NOT EXISTS app_settings (
+        key VARCHAR(64) PRIMARY KEY,
+        value VARCHAR(256) NOT NULL,
+        updated_at TIMESTAMP DEFAULT NOW()
+      );
     `);
     console.log('✅ PostgreSQL 数据表初始化完成');
+  }
+
+  /**
+   * 取签名密钥；不存在则生成并落库。
+   * 平台不允许注入 AUTH_SECRET 时，用它替代「内置公开常量」，
+   * 既避免密钥可被外部推断，又保证重启后登录态不失效。
+   */
+  async getOrCreateAuthSecret(): Promise<string | null> {
+    const existing = await this.pool.query<{ value: string }>(
+      "SELECT value FROM app_settings WHERE key = 'auth_secret'"
+    );
+    if (existing.rows[0]?.value) return existing.rows[0].value;
+
+    const secret = randomBytes(32).toString('hex');
+    await this.pool.query(
+      "INSERT INTO app_settings (key, value) VALUES ('auth_secret', $1) ON CONFLICT (key) DO NOTHING",
+      [secret]
+    );
+    const again = await this.pool.query<{ value: string }>(
+      "SELECT value FROM app_settings WHERE key = 'auth_secret'"
+    );
+    return again.rows[0]?.value ?? null;
   }
 
   // ========== 班级管理 ==========

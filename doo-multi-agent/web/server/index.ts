@@ -62,17 +62,44 @@ const RATE_LIMIT_GLOBAL_PER_MIN = Number(
     (RATE_LIMIT_PER_MIN > 0 ? RATE_LIMIT_PER_MIN * 10 : 0)
 );
 
-/** 令牌签名密钥（默认复用 ACCESS_CODE；生产更推荐单独设置 AUTH_SECRET） */
-const AUTH_SECRET = (process.env.AUTH_SECRET || ACCESS_CODE || 'doo-dev-insecure-secret').trim();
+/** 令牌签名密钥：优先 AUTH_SECRET，其次 ACCESS_CODE；都没有时用随机密钥（不再回退到公开常量） */
+const ENV_AUTH_SECRET = (process.env.AUTH_SECRET || ACCESS_CODE || '').trim();
+let AUTH_SECRET = ENV_AUTH_SECRET || randomUUID().replace(/-/g, '') + randomUUID().replace(/-/g, '');
 const AUTH_TOKEN_TTL_MS = (Number(process.env.AUTH_TOKEN_TTL_HOURS) || 12) * 60 * 60 * 1000;
 /** 承载登录令牌的自定义头（避免与 Basic 共用一个 Authorization 字段） */
 const AUTH_HEADER = 'x-auth-token';
+/** 自助注册邀请码；未设置时注册仅管理员可用（默认关闭自注册） */
+const REGISTER_CODE = (process.env.REGISTER_CODE || '').trim();
 
 if (!ACCESS_CODE) {
   console.warn('⚠️  未设置 ACCESS_CODE —— 所有接口当前处于公开状态，公网部署前请务必设置');
 }
-if (!process.env.AUTH_SECRET && !ACCESS_CODE) {
-  console.warn('⚠️  未设置 AUTH_SECRET 且未设置 ACCESS_CODE —— 令牌使用内置开发密钥，请勿用于生产');
+if (!ENV_AUTH_SECRET) {
+  console.warn(
+    '⚠️  未设置 AUTH_SECRET / ACCESS_CODE —— 已生成随机签名密钥（启用数据库时会持久化），不再使用内置公开密钥'
+  );
+}
+
+/**
+ * 无显式密钥且启用了数据库时，把随机密钥落库复用，
+ * 避免每次重启/重新部署后所有登录态失效。
+ */
+async function ensurePersistentAuthSecret(): Promise<void> {
+  if (ENV_AUTH_SECRET) return;
+  const pg = getPostgres();
+  if (!pg) return;
+  try {
+    const secret = await pg.getOrCreateAuthSecret();
+    if (secret) {
+      AUTH_SECRET = secret;
+      console.log('🔑 已加载数据库中的持久化签名密钥');
+    }
+  } catch (err) {
+    console.warn(
+      '⚠️  签名密钥持久化失败，继续使用进程内随机密钥:',
+      err instanceof Error ? err.message : err
+    );
+  }
 }
 
 /** 探活与前置检查必须放行 */
@@ -301,6 +328,7 @@ const system = new DOOMultiAgentSystem();
 system.initialize().then(async () => {
   console.log('✅ DOO多智能体系统服务已启动');
   try {
+    await ensurePersistentAuthSecret();
     const pg = getPostgres();
     if (pg) {
       await pg.seedDefaultClasses();
@@ -364,7 +392,7 @@ function sanitizePortraitInPlace(portrait: unknown): void {
 }
 
 // 评估叙事
-app.post('/api/assess', async (req, res) => {
+app.post('/api/assess', requireAuth, async (req, res) => {
   try {
     const { childId, childName, classId, content, scenario } = req.body;
 
@@ -426,7 +454,7 @@ app.post('/api/assess', async (req, res) => {
 });
 
 // 运行场景
-app.post('/api/scenario/:type', async (req, res) => {
+app.post('/api/scenario/:type', requireAuth, async (req, res) => {
   try {
     const { type } = req.params;
     const { childId, childName, classId, content } = req.body;
@@ -461,7 +489,7 @@ app.post('/api/scenario/:type', async (req, res) => {
 });
 
 // 获取幼儿画像
-app.get('/api/portrait/:childId', async (req, res) => {
+app.get('/api/portrait/:childId', requireAuth, async (req, res) => {
   try {
     const { childId } = req.params;
     const portrait = await system.getPortrait(childId);
@@ -480,7 +508,7 @@ app.get('/api/portrait/:childId', async (req, res) => {
 });
 
 // 获取所有画像
-app.get('/api/portraits', async (req, res) => {
+app.get('/api/portraits', requireAuth, async (req, res) => {
   try {
     let portraits = await system.portraitStorage.loadAllPortraits();
     // 班级老师只看本班学生；admin（无 classId）看全部
@@ -495,7 +523,7 @@ app.get('/api/portraits', async (req, res) => {
 });
 
 // 生成雷达图
-app.get('/api/radar/:childId', async (req, res) => {
+app.get('/api/radar/:childId', requireAuth, async (req, res) => {
   try {
     const { childId } = req.params;
     const radar = await system.generateRadarChart(childId);
@@ -506,7 +534,7 @@ app.get('/api/radar/:childId', async (req, res) => {
 });
 
 // 生成报告
-app.get('/api/report/:childId', async (req, res) => {
+app.get('/api/report/:childId', requireAuth, async (req, res) => {
   try {
     const { childId } = req.params;
     const report = await system.generatePortraitReport(childId);
@@ -517,7 +545,7 @@ app.get('/api/report/:childId', async (req, res) => {
 });
 
 // 删除幼儿画像
-app.delete('/api/portrait/:childId', async (req, res) => {
+app.delete('/api/portrait/:childId', requireAuth, async (req, res) => {
   try {
     const { childId } = req.params;
     const deleted = await system.portraitStorage.deletePortrait(childId);
@@ -533,7 +561,7 @@ app.delete('/api/portrait/:childId', async (req, res) => {
 });
 
 // 获取统计数据
-app.get('/api/stats', async (req, res) => {
+app.get('/api/stats', requireAuth, async (req, res) => {
   try {
     let portraits = await system.portraitStorage.loadAllPortraits();
     // 与 /api/portraits 同口径：班级老师只统计本班学生
@@ -591,7 +619,7 @@ app.get('/api/stats', async (req, res) => {
 // ========== 多轮对话 API ==========
 
 // 开始对话
-app.post('/api/conversation/start', async (req, res) => {
+app.post('/api/conversation/start', requireAuth, async (req, res) => {
   try {
     const { childName, classId, scenario } = req.body;
     if (typeof childName !== 'string' || !childName.trim()) {
@@ -624,7 +652,7 @@ app.post('/api/conversation/start', async (req, res) => {
 });
 
 // 对话轮次：孩子说话 → 多多回应
-app.post('/api/conversation/turn', async (req, res) => {
+app.post('/api/conversation/turn', requireAuth, async (req, res) => {
   try {
     const { sessionId, message } = req.body;
     if (
@@ -700,7 +728,7 @@ app.post('/api/conversation/turn', async (req, res) => {
 });
 
 // 结束对话 → 触发三智能体评估
-app.post('/api/conversation/end', async (req, res) => {
+app.post('/api/conversation/end', requireAuth, async (req, res) => {
   try {
     const { sessionId } = req.body;
     if (!sessionId) {
@@ -820,6 +848,14 @@ app.post('/api/auth/login', async (req, res) => {
 // 注册
 app.post('/api/auth/register', async (req, res) => {
   try {
+    // 自注册默认关闭：只有管理员（后台加人）或持有 REGISTER_CODE 邀请码时放行
+    const requester = getAuthUser(req);
+    const invite = typeof req.body?.inviteCode === 'string' ? req.body.inviteCode.trim() : '';
+    const allowedByInvite = Boolean(REGISTER_CODE) && invite === REGISTER_CODE;
+    if (requester?.r !== 'admin' && !allowedByInvite) {
+      return res.status(403).json({ error: '注册已关闭，请联系管理员开通账号' });
+    }
+
     const { username, password, name, classId } = req.body;
     if (
       typeof username !== 'string' ||
@@ -1220,6 +1256,52 @@ async function volcSynthesize(text: string, speedRatio: number): Promise<Buffer>
   return Buffer.from(json.data, 'base64');
 }
 
+// 豆包 Seed-Audio 童声合成：用文本提示词描述音色，返回 JSON.audio 为 base64 mp3。
+// 音色最贴近幼儿园小孩，代价是单句需 10s 级生成时间（无流式）。
+const SEED_TTS_API_KEY = (process.env.VOLC_SEED_API_KEY || '').trim();
+const SEED_TTS_MODEL = (process.env.VOLC_SEED_MODEL || 'seed-audio-1.0').trim();
+const SEED_TTS_PROMPT = (
+  process.env.VOLC_SEED_VOICE_PROMPT ||
+  '一个5岁的小男孩，奶声奶气、活泼开朗，语速稍慢，开心地说道：'
+).trim();
+const SEED_TTS_API = 'https://openspeech.bytedance.com/api/v3/tts/create';
+const seedTtsEnabled = Boolean(SEED_TTS_API_KEY);
+if (seedTtsEnabled) {
+  console.log(`🎙️ 豆包 Seed-Audio 童声 TTS 已启用，模型: ${SEED_TTS_MODEL}`);
+}
+
+async function seedSynthesize(text: string, speechRate: number): Promise<Buffer> {
+  const resp = await fetch(SEED_TTS_API, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Api-Key': SEED_TTS_API_KEY,
+    },
+    body: JSON.stringify({
+      model: SEED_TTS_MODEL,
+      text_prompt: `${SEED_TTS_PROMPT}“${text}”`,
+      audio_config: {
+        format: 'mp3',
+        sample_rate: 24000,
+        pitch_rate: 0,
+        // seed-audio 的语速是百分比整数，限制在 -50~100 之间
+        speech_rate: Math.max(-50, Math.min(100, speechRate)),
+        loudness_rate: 0,
+      },
+      watermark: {},
+    }),
+    signal: AbortSignal.timeout(180000),
+  });
+  if (!resp.ok) {
+    throw new Error(`seed-audio HTTP ${resp.status}`);
+  }
+  const json = (await resp.json()) as { audio?: string; message?: string };
+  if (!json.audio) {
+    throw new Error(`seed-audio 未返回音频: ${json.message || 'empty'}`);
+  }
+  return Buffer.from(json.audio, 'base64');
+}
+
 /** TTS 缓存有效期。沙箱磁盘仅 3GB，缓存必须可回收（原先只写不删） */
 const TTS_CACHE_TTL_MS = (Number(process.env.TTS_CACHE_TTL_HOURS) || 24) * 60 * 60 * 1000;
 
@@ -1254,7 +1336,7 @@ async function fetchAudio(url: string): Promise<Buffer> {
   return Buffer.from(await r.arrayBuffer());
 }
 
-app.post('/api/tts', async (req, res) => {
+app.post('/api/tts', requireAuth, async (req, res) => {
   try {
     const { text, rate } = req.body;
     if (!text || typeof text !== 'string') {
@@ -1269,7 +1351,12 @@ app.post('/api/tts', async (req, res) => {
 
     // 火山原生音色（如奶气萌娃）本身已足够幼态，前端不再叠加变调，通过响应头告知
     const useVolc = volcTtsEnabled;
-    const providerKey = useVolc ? `volc|${VOLC_TTS_VOICE}` : `coze|${TTS_SPEAKER}`;
+    const useSeed = !useVolc && seedTtsEnabled;
+    const providerKey = useVolc
+      ? `volc|${VOLC_TTS_VOICE}`
+      : useSeed
+        ? `seed|${SEED_TTS_PROMPT}`
+        : `coze|${TTS_SPEAKER}`;
     const hash = createHash('md5').update(`${providerKey}|${speechRate}|${text}`).digest('hex').slice(0, 12);
     const outFile = join(ttsCacheDir, `${hash}.mp3`);
 
@@ -1278,7 +1365,7 @@ app.post('/api/tts', async (req, res) => {
       const audio = readFileSync(outFile);
       res.setHeader('Content-Type', 'audio/mpeg');
       res.setHeader('Cache-Control', 'public, max-age=86400');
-      res.setHeader('X-TTS-Provider', useVolc ? 'volc' : 'coze');
+      res.setHeader('X-TTS-Provider', useVolc ? 'volc' : useSeed ? 'seed' : 'coze');
       return res.send(audio);
     }
 
@@ -1293,6 +1380,15 @@ app.post('/api/tts', async (req, res) => {
         audio = await synthesizeViaCoze(req, text, speechRate);
         writeFileSync(outFile, audio);
       }
+    } else if (useSeed) {
+      try {
+        audio = await seedSynthesize(text, speechRate);
+        writeFileSync(outFile, audio);
+      } catch (err) {
+        console.warn('Seed-Audio TTS 失败，回落平台托管:', (err as Error).message);
+        audio = await synthesizeViaCoze(req, text, speechRate);
+        writeFileSync(outFile, audio);
+      }
     } else {
       audio = await synthesizeViaCoze(req, text, speechRate);
       writeFileSync(outFile, audio);
@@ -1300,7 +1396,7 @@ app.post('/api/tts', async (req, res) => {
 
     res.setHeader('Content-Type', 'audio/mpeg');
     res.setHeader('Cache-Control', 'public, max-age=86400');
-    res.setHeader('X-TTS-Provider', useVolc ? 'volc' : 'coze');
+    res.setHeader('X-TTS-Provider', useVolc ? 'volc' : useSeed ? 'seed' : 'coze');
     res.send(audio);
   } catch (error) {
     console.error('TTS 生成失败:', (error as Error).message);
@@ -1360,7 +1456,7 @@ function detectAudioExt(buf: Buffer): string {
 // 而不是被平台层直接拒收（那样前端只能拿到不可读的失败）。
 // 平台请求体上限约 16MB。录音统一压到 15MB 以内，留出余量；超限给出明确提示而非静默失败。
 const MAX_STT_BYTES = 15 * 1024 * 1024;
-app.post('/api/stt', express.raw({ type: () => true, limit: '15mb' }), async (req, res) => {
+app.post('/api/stt', requireAuth, express.raw({ type: () => true, limit: '15mb' }), async (req, res) => {
   const audio = req.body as Buffer;
   if (!Buffer.isBuffer(audio) || audio.length < 1000) {
     return res.status(400).json({ error: '音频数据无效或太短' });

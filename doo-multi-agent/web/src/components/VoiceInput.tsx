@@ -141,9 +141,13 @@ const VoiceInput: React.FC<VoiceInputProps> = ({ onTranscript }) => {
     }
     try {
       // 直接以原始二进制发送音频（不用 FormData，避免 multipart 信封破坏音频数据）
+      const token = localStorage.getItem('doo_token');
       const res = await fetch('/api/stt', {
         method: 'POST',
-        headers: { 'Content-Type': 'audio/wav' },
+        headers: {
+          'Content-Type': 'audio/wav',
+          ...(token ? { 'X-Auth-Token': token } : {}),
+        },
         body: blob,
       });
       const data = await res.json().catch(() => ({}));

@@ -115,7 +115,7 @@ export class LLMClient {
       model: opts.model || this.config.model,
       messages: [{ role: 'user', content: prompt }],
       temperature: opts.temperature ?? this.config.temperature ?? 0.7,
-      max_tokens: this.config.maxTokens ?? 2000,
+      max_tokens: this.config.maxTokens ?? 8192,
       ...this.extraFields(),
     };
   }
@@ -194,7 +194,7 @@ export class LLMClient {
         // Anthropic 的 system 是顶层字段，不是 messages 角色
         ...(opts.system ? { system: opts.system } : {}),
         messages: [{ role: 'user', content: prompt }],
-        max_tokens: this.config.maxTokens ?? 2000,
+        max_tokens: this.config.maxTokens ?? 8192,
         temperature: opts.temperature ?? this.config.temperature ?? 0.7,
         ...this.extraFields(),
       },

@@ -43,7 +43,7 @@ export const defaultConfig: SystemConfig = {
     apiKey: process.env.LLM_API_KEY || process.env.OPENAI_API_KEY || '',
     model: process.env.LLM_MODEL || 'doubao-seed-2-0-pro-260215',
     temperature: envNumber(process.env.LLM_TEMPERATURE, 0.7),
-    maxTokens: envNumber(process.env.LLM_MAX_TOKENS, 2000),
+    maxTokens: envNumber(process.env.LLM_MAX_TOKENS, 8192),
     extraBody: parseExtraBody(),
   },
   storage: {
@@ -184,7 +184,7 @@ export function loadConfig(): SystemConfig {
       baseURL: process.env.LLM_BASE_URL || defaultConfig.llm.baseURL,
       model: process.env.LLM_MODEL || defaultConfig.llm.model,
       temperature: envNumber(process.env.LLM_TEMPERATURE, defaultConfig.llm.temperature ?? 0.7),
-      maxTokens: envNumber(process.env.LLM_MAX_TOKENS, defaultConfig.llm.maxTokens ?? 2000),
+      maxTokens: envNumber(process.env.LLM_MAX_TOKENS, defaultConfig.llm.maxTokens ?? 8192),
       extraBody: parseExtraBody(),
     },
     storage: {
