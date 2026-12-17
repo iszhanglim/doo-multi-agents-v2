@@ -80,26 +80,79 @@ if (!ENV_AUTH_SECRET) {
   );
 }
 
+/** 签名密钥是否已在数据库中持久化（成功读写后置 true） */
+let authSecretPersisted = false;
+let authSecretTask: Promise<void> | null = null;
+let warnedNoAuthSecretStorage = false;
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/** 给可能挂起的数据库请求加超时（Neon 跨境延迟高，连接可能长时间无响应） */
+function withTimeout<T>(p: Promise<T>, ms: number, label: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`${label} 超时（${ms}ms）`)), ms);
+    p.then(
+      (v) => {
+        clearTimeout(timer);
+        resolve(v);
+      },
+      (e) => {
+        clearTimeout(timer);
+        reject(e);
+      }
+    );
+  });
+}
+
 /**
  * 无显式密钥且启用了数据库时，把随机密钥落库复用，
  * 避免每次重启/重新部署后所有登录态失效。
+ *
+ * 单飞 Promise：启动初始化与登录接口共用同一次尝试；最多重试 3 次，
+ * 全失败后重置，下次登录会再试一次（不阻塞登录成功路径太久，超时 15s）。
  */
-async function ensurePersistentAuthSecret(): Promise<void> {
-  if (ENV_AUTH_SECRET) return;
-  const pg = getPostgres();
-  if (!pg) return;
-  try {
-    const secret = await pg.getOrCreateAuthSecret();
-    if (secret) {
-      AUTH_SECRET = secret;
-      console.log('🔑 已加载数据库中的持久化签名密钥');
+function ensurePersistentAuthSecret(): Promise<void> {
+  if (ENV_AUTH_SECRET || authSecretPersisted) return Promise.resolve();
+  if (authSecretTask) return authSecretTask;
+
+  authSecretTask = (async () => {
+    const pg = getPostgres();
+    if (!pg) {
+      if (!warnedNoAuthSecretStorage) {
+        warnedNoAuthSecretStorage = true;
+        console.warn('⚠️  未检测到 PostgreSQL 存储，签名密钥仅保存在当前进程内存（重启后登录态失效）');
+      }
+      authSecretPersisted = true; // 无库可用，不再重复尝试
+      return;
     }
-  } catch (err) {
-    console.warn(
-      '⚠️  签名密钥持久化失败，继续使用进程内随机密钥:',
-      err instanceof Error ? err.message : err
-    );
-  }
+    console.log('🔐 正在检查/写入数据库中的持久化签名密钥...');
+    const maxAttempts = 3;
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      try {
+        const secret = await withTimeout(pg.getOrCreateAuthSecret(), 15_000, '读取/写入 auth_secret');
+        if (secret) {
+          AUTH_SECRET = secret;
+          authSecretPersisted = true;
+          console.log(`🔑 已加载数据库中的持久化签名密钥（长度 ${secret.length}）`);
+          return;
+        }
+        console.warn(`⚠️  签名密钥持久化第 ${attempt}/${maxAttempts} 次未读写到有效值`);
+      } catch (err) {
+        console.warn(
+          `⚠️  签名密钥持久化第 ${attempt}/${maxAttempts} 次失败:`,
+          err instanceof Error ? err.message : err
+        );
+      }
+      if (attempt < maxAttempts) await sleep(attempt * 1000);
+    }
+    // 全部失败：释放单飞，后续登录时会再触发一次尝试
+    authSecretTask = null;
+    console.warn('⚠️  签名密钥暂未持久化，当前使用进程内随机密钥；下次登录时将重试写入');
+  })();
+
+  return authSecretTask;
 }
 
 /** 探活与前置检查必须放行 */
@@ -776,8 +829,15 @@ app.post('/api/conversation/end', requireAuth, async (req, res) => {
 
 // 获取 PostgreSQL 存储实例
 function getPostgres(): PostgresStorage | null {
-  const storage = system.portraitStorage;
-  return storage instanceof PostgresStorage ? storage : null;
+  const storage = system.portraitStorage as unknown as Partial<PostgresStorage> | null | undefined;
+  // 不用 instanceof：部署构建产物中 src 与 web/server 分处 dist/src、dist/web/server，
+  // 同一类文件可能被 tsx 加载成两份模块实例，instanceof 会误判为 false，
+  // 导致所有 PostgreSQL 分支（包括 auth_secret 落库）被静默跳过。
+  // 改用能力检测（鸭子类型）判断，规避多实例问题。
+  if (storage && typeof storage.getOrCreateAuthSecret === 'function') {
+    return storage as PostgresStorage;
+  }
+  return null;
 }
 
 // 默认口令清单：命中则要求首次登录后强制修改密码（P0-1）
@@ -801,6 +861,10 @@ app.post('/api/auth/login', async (req, res) => {
     if (typeof username !== 'string' || typeof password !== 'string' || !username || !password) {
       return res.status(400).json({ error: '请输入用户名和密码' });
     }
+
+    // 签发令牌前确保签名密钥已完成持久化（若启动期落库失败，这里兜底重试一次），
+    // 避免用进程内随机密钥签出的令牌在密钥落库后失效。
+    await ensurePersistentAuthSecret();
 
     const pg = getPostgres();
     if (!pg) {
