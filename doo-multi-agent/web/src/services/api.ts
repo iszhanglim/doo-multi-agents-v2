@@ -28,6 +28,17 @@ async function fetchApi<T>(url: string, options?: RequestInit): Promise<T> {
   });
 
   if (!response.ok) {
+    // 令牌过期/失效：清理本地登录态并回到登录页，避免停留在「假登录」界面。
+    if (response.status === 401 && token) {
+      try {
+        localStorage.removeItem('doo_user');
+        localStorage.removeItem('doo_username');
+        localStorage.removeItem(TOKEN_KEY);
+      } catch {
+        /* 忽略存储不可用 */
+      }
+      window.location.reload();
+    }
     const error = (await response.json().catch(() => ({}))) as { error?: string };
     throw new Error(error.error || `HTTP ${response.status}`);
   }

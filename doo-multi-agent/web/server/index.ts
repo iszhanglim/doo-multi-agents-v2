@@ -199,20 +199,29 @@ function isGlobalRateLimited(): boolean {
 
 // =========== 登录令牌（HMAC 签名，无状态，可跨实例） ===========
 
+/** 令牌格式版本：引入默认密码令牌限制后旧版本令牌（无 v 字段）一律失效，强制重新登录 */
+const AUTH_TOKEN_VERSION = 2;
+
 interface AuthTokenPayload {
+  /** 令牌格式版本 */
+  v: number;
   /** username */
   u: string;
   /** role: teacher | admin */
   r: string;
   /** 过期时间戳（ms） */
   e: number;
+  /** 使用默认口令登录、必须先改密：为 true 时除改密接口外一律拒绝 */
+  p?: boolean;
 }
 
-function signAuthToken(user: { username: string; role: string }): string {
+function signAuthToken(user: { username: string; role: string }, mustChangePassword = false): string {
   const payload: AuthTokenPayload = {
+    v: AUTH_TOKEN_VERSION,
     u: user.username,
     r: user.role,
     e: Date.now() + AUTH_TOKEN_TTL_MS,
+    ...(mustChangePassword ? { p: true } : {}),
   };
   const body = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
   const sig = createHmac('sha256', AUTH_SECRET).update(body).digest('base64url');
@@ -234,6 +243,7 @@ function verifyAuthToken(token: string): AuthTokenPayload | null {
   try {
     const payload = JSON.parse(Buffer.from(body, 'base64url').toString('utf8')) as AuthTokenPayload;
     if (!payload || typeof payload.u !== 'string' || typeof payload.e !== 'number') return null;
+    if (payload.v !== AUTH_TOKEN_VERSION) return null; // 旧格式令牌（可能来自默认密码登录）一律作废
     if (payload.e < Date.now()) return null; // 已过期
     return payload;
   } catch {
@@ -257,8 +267,26 @@ function getAuthUser(req: Request): AuthTokenPayload | null {
   return verifyAuthToken(token.trim());
 }
 
-/** 要求已登录（任意角色） */
+/** 使用默认口令登录的令牌：只允许调用改密接口，其余业务接口一律拒绝 */
+function rejectPendingPasswordChange(user: AuthTokenPayload, res: Response): boolean {
+  if (!user.p) return false;
+  res.status(403).json({ error: '请先修改默认密码后再使用系统', code: 'MUST_CHANGE_PASSWORD' });
+  return true;
+}
+
+/** 要求已登录（任意角色），且已完成默认密码修改 */
 function requireAuth(req: Request, res: Response, next: NextFunction): void {
+  const user = getAuthUser(req);
+  if (!user) {
+    res.status(401).json({ error: '请先登录' });
+    return;
+  }
+  if (rejectPendingPasswordChange(user, res)) return;
+  next();
+}
+
+/** 仅校验已登录，允许默认密码令牌通过（专供 /api/auth/password 改密接口） */
+function requireAuthAllowPendingPassword(req: Request, res: Response, next: NextFunction): void {
   if (!getAuthUser(req)) {
     res.status(401).json({ error: '请先登录' });
     return;
@@ -266,13 +294,14 @@ function requireAuth(req: Request, res: Response, next: NextFunction): void {
   next();
 }
 
-/** 要求管理员角色 */
+/** 要求管理员角色（且已完成默认密码修改） */
 function requireAdmin(req: Request, res: Response, next: NextFunction): void {
   const user = getAuthUser(req);
   if (!user) {
     res.status(401).json({ error: '请先登录' });
     return;
   }
+  if (rejectPendingPasswordChange(user, res)) return;
   if (user.r !== 'admin') {
     res.status(403).json({ error: '需要管理员权限' });
     return;
@@ -880,11 +909,12 @@ app.post('/api/auth/login', async (req, res) => {
       if (!user || user.password !== password) {
         return res.status(401).json({ error: '用户名或密码错误' });
       }
+      // 本地 JSON 演示模式没有持久化改密能力，不强制改密（否则会锁死本地开发）
       return res.json({
         success: true,
         user: { id: username, name: user.name, role: user.role, avatar: user.role === 'admin' ? '🔧' : '👩‍🏫' },
         token: signAuthToken({ username, role: user.role }),
-        mustChangePassword: isDefaultPassword(username, password),
+        mustChangePassword: false,
       });
     }
 
@@ -898,11 +928,12 @@ app.post('/api/auth/login', async (req, res) => {
       return res.status(401).json({ error: '用户名或密码错误' });
     }
 
+    const mustChangePassword = isDefaultPassword(username, password);
     res.json({
       success: true,
       user: { id: username, name: user.name, role: user.role, classId: user.class_id, avatar: user.avatar },
-      token: signAuthToken({ username, role: user.role }),
-      mustChangePassword: isDefaultPassword(username, password),
+      token: signAuthToken({ username, role: user.role }, mustChangePassword),
+      mustChangePassword,
     });
   } catch (error) {
     res.status(500).json({ error: '登录失败', message: (error as Error).message });
@@ -916,7 +947,8 @@ app.post('/api/auth/register', async (req, res) => {
     const requester = getAuthUser(req);
     const invite = typeof req.body?.inviteCode === 'string' ? req.body.inviteCode.trim() : '';
     const allowedByInvite = Boolean(REGISTER_CODE) && invite === REGISTER_CODE;
-    if (requester?.r !== 'admin' && !allowedByInvite) {
+    // 默认密码令牌（p=true）不能用于加人，必须先完成改密
+    if ((!requester || requester.p || requester.r !== 'admin') && !allowedByInvite) {
       return res.status(403).json({ error: '注册已关闭，请联系管理员开通账号' });
     }
 
@@ -980,7 +1012,7 @@ app.get('/api/auth/users', requireAdmin, async (req, res) => {
 
 // 修改密码（本人；管理员可代改他人）
 // 原先无任何授权校验 —— 只持共享口令即可改任意用户密码。
-app.post('/api/auth/password', requireAuth, async (req, res) => {
+app.post('/api/auth/password', requireAuthAllowPendingPassword, async (req, res) => {
   try {
     const authUser = getAuthUser(req);
     if (!authUser) {
@@ -1001,8 +1033,9 @@ app.post('/api/auth/password', requireAuth, async (req, res) => {
     if (newPassword.length < 6) {
       return res.status(400).json({ error: '新密码至少 6 位' });
     }
-    // 令牌里的身份必须与目标账号一致，除非调用者是管理员
-    if (authUser.u !== username && authUser.r !== 'admin') {
+    // 令牌里的身份必须与目标账号一致，除非调用者是管理员；
+    // 默认密码令牌（p=true）只能改自己的密码，不能代改他人
+    if (authUser.u !== username && (authUser.r !== 'admin' || authUser.p)) {
       return res.status(403).json({ error: '只能修改自己的密码' });
     }
 

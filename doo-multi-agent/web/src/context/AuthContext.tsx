@@ -53,6 +53,18 @@ async function fetchApi<T>(url: string, options?: RequestInit): Promise<T> {
   // 否则抛出的会是难以定位的 "Unexpected token < in JSON"
   const data = (await response.json().catch(() => ({}))) as Record<string, unknown>;
   if (!response.ok) {
+    // 令牌过期/失效：清理本地登录态并回到登录页，避免停留在「假登录」界面。
+    // 登录与改密接口的 401 属于业务校验（密码错误），不能触发登出。
+    if (response.status === 401 && url !== '/auth/login' && url !== '/auth/password' && token) {
+      try {
+        localStorage.removeItem(USER_SESSION_KEY);
+        localStorage.removeItem(USERNAME_KEY);
+        localStorage.removeItem(TOKEN_KEY);
+      } catch {
+        /* 忽略存储不可用 */
+      }
+      window.location.reload();
+    }
     throw new Error((data.error as string) || `HTTP ${response.status}`);
   }
   return data as T;
@@ -76,13 +88,20 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         method: 'POST',
         body: JSON.stringify({ username, password }),
       });
-      setUser(res.user);
-      localStorage.setItem(USER_SESSION_KEY, JSON.stringify(res.user));
       localStorage.setItem(USERNAME_KEY, username);
       if (res.token) {
         localStorage.setItem(TOKEN_KEY, res.token);
       }
-      return { ok: true, mustChangePassword: res.mustChangePassword === true };
+      if (res.mustChangePassword === true) {
+        // 默认口令：此时不能写入登录态，否则 App 会立刻切到主界面、
+        // 跳过 LoginPage 的强制改密表单；只保留改密接口所需的令牌与用户名。
+        setUser(null);
+        localStorage.removeItem(USER_SESSION_KEY);
+        return { ok: true, mustChangePassword: true };
+      }
+      setUser(res.user);
+      localStorage.setItem(USER_SESSION_KEY, JSON.stringify(res.user));
+      return { ok: true, mustChangePassword: false };
     } catch {
       return { ok: false, mustChangePassword: false };
     }
